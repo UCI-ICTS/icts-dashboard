@@ -39,7 +39,12 @@ def get_hpo_term_by_id(hpo_ids: List[str]) -> List[Dict]:
     return output
 
 
-def lookup_hpo_terms(search_text: str, limit: int = 25) -> QuerySet:
+def lookup_hpo_terms(
+        search_text: str,
+        limit: int | None = 25,
+        *,
+        min_score: float | None = None
+    ) -> QuerySet:
     """
     Return active HPO terms ranked by similarity to the supplied search text.
 
@@ -61,7 +66,7 @@ def lookup_hpo_terms(search_text: str, limit: int = 25) -> QuerySet:
     # class if you know the exact delimiter used to build synonyms_concat)
     synonym_exact = rf"(^|[^[:alnum:]]){re.escape(needle)}($|[^[:alnum:]])"
 
-    return (
+    qs = (
         HPOTerm.objects
         .filter(deprecated=False)
         .annotate(
@@ -86,13 +91,20 @@ def lookup_hpo_terms(search_text: str, limit: int = 25) -> QuerySet:
                 F("synonym_score"),
             )
         )
-        .filter(
+    )
+
+    if min_score is not None:
+        # Hard cutoff: the score threshold replaces the looser icontains/0.3 filter
+        qs = qs.filter(similarity__gt=min_score)
+    else:
+        qs = qs.filter(
             Q(label__icontains=search_text)
             | Q(synonyms_concat__icontains=search_text)
-            | Q(similarity__gte=0.15)
+            | Q(similarity__gte=0.3)
         )
-        .order_by("-match_tier", "-similarity", "label")[:limit]
-    )
+
+    qs = qs.order_by("-match_tier", "-similarity", "label")
+    return qs[:limit] if limit is not None else qs
 
 
 def get_hpo_descendant_ids(
@@ -213,7 +225,8 @@ def phenotype_cohort_summary(participants: QuerySet) -> dict:
 def resolve_hpo_inputs(
     inputs: Iterable[str],
     *,
-    limit_per_input: int = 5,
+    min_score: float = 0.55,
+    max_matches: int = 50,    # safety cap, see below
 ) -> tuple[set[str], list[dict]]:
     """
     Resolve a mixture of HPO IDs and text labels into HPO term IDs.
@@ -243,7 +256,9 @@ def resolve_hpo_inputs(
                 )[:1]
             )
         else:
-            matches = list(lookup_hpo_terms(value, limit=limit_per_input))
+            matches = list(
+                lookup_hpo_terms(value, limit=max_matches, min_score=min_score)
+            )
 
         if not matches:
             resolutions.append({
