@@ -41,9 +41,8 @@ def get_hpo_term_by_id(hpo_ids: List[str]) -> List[Dict]:
 
 def lookup_hpo_terms(
         search_text: str,
-        limit: int | None = 25,
-        *,
-        min_score: float | None = None
+        min_score: float,
+        max_matches: int,
     ) -> QuerySet:
     """
     Return active HPO terms ranked by similarity to the supplied search text.
@@ -104,7 +103,7 @@ def lookup_hpo_terms(
         )
 
     qs = qs.order_by("-match_tier", "-similarity", "label")
-    return qs[:limit] if limit is not None else qs
+    return qs[:max_matches] if max_matches is not None else qs
 
 
 def get_hpo_descendant_ids(
@@ -224,9 +223,8 @@ def phenotype_cohort_summary(participants: QuerySet) -> dict:
 
 def resolve_hpo_inputs(
     inputs: Iterable[str],
-    *,
-    min_score: float = 0.55,
-    max_matches: int = 50,    # safety cap, see below
+    min_score: float,
+    max_matches: int,    # safety cap, see below
 ) -> tuple[set[str], list[dict]]:
     """
     Resolve a mixture of HPO IDs and text labels into HPO term IDs.
@@ -257,7 +255,7 @@ def resolve_hpo_inputs(
             )
         else:
             matches = list(
-                lookup_hpo_terms(value, limit=max_matches, min_score=min_score)
+                lookup_hpo_terms(value, min_score=min_score, max_matches=max_matches)
             )
 
         if not matches:
@@ -278,8 +276,13 @@ def resolve_hpo_inputs(
             # Top match, kept so existing consumers of these keys don't break
             "hpo_id": matches[0].hpo_id,
             "label": matches[0].label,
+            "similarity_score": matches[0].similarity,
             "matches": [
-                {"hpo_id": term.hpo_id, "label": term.label}
+                {
+                    "hpo_id": term.hpo_id,
+                    "label": term.label,
+                    "similarity_score": term.similarity,
+                }
                 for term in matches
             ],
         })
