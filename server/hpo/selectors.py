@@ -2,12 +2,13 @@
 # hpo/selectors.py
 
 from collections.abc import Iterable
-from django.contrib.postgres.search import TrigramSimilarity
-from django.db.models import F, Q, QuerySet
+from django.contrib.postgres.search import TrigramWordSimilarity
+from django.db.models import Case, When, Value, IntegerField, F, Q, QuerySet
 from django.db.models.functions import Greatest
 from typing import List, Dict
 from hpo.models import HPOTerm, HPOEdge
 from metadata.models import Phenotype, Participant
+import re
 
 def get_hpo_term_by_id(hpo_ids: List[str]) -> List[Dict]:
     """
@@ -17,7 +18,7 @@ def get_hpo_term_by_id(hpo_ids: List[str]) -> List[Dict]:
     hpo_list = [hpo_id.strip() for hpo_id in hpo_ids if hpo_id and hpo_id.strip()]
     if not hpo_list:
         return []
-    
+
     terms = HPOTerm.objects.filter(hpo_id__in=hpo_list)
     by_id = {term.hpo_id: term for term in terms}
     output = []
@@ -34,11 +35,15 @@ def get_hpo_term_by_id(hpo_ids: List[str]) -> List[Dict]:
                 "release": term.release,
                 "deprecated": term.deprecated,
             })
-    
+
     return output
 
 
-def lookup_hpo_terms(search_text: str, limit: int = 25) -> QuerySet:
+def lookup_hpo_terms(
+        search_text: str,
+        min_score: float,
+        max_matches: int,
+    ) -> QuerySet:
     """
     Return active HPO terms ranked by similarity to the supplied search text.
 
@@ -46,7 +51,6 @@ def lookup_hpo_terms(search_text: str, limit: int = 25) -> QuerySet:
     ranked using PostgreSQL trigram similarity.
     """
     search_text = search_text.strip()
-
     if not search_text:
         return HPOTerm.objects.none()
 
@@ -56,17 +60,28 @@ def lookup_hpo_terms(search_text: str, limit: int = 25) -> QuerySet:
             deprecated=False,
         )
 
-    return (
+    needle = search_text.lower()
+    # Whole-phrase match inside the concatenated synonyms (adjust the boundary
+    # class if you know the exact delimiter used to build synonyms_concat)
+    synonym_exact = rf"(^|[^[:alnum:]]){re.escape(needle)}($|[^[:alnum:]])"
+
+    qs = (
         HPOTerm.objects
         .filter(deprecated=False)
         .annotate(
-            label_score=TrigramSimilarity(
-                "label_normalized",
-                search_text.lower(),
+            match_tier=Case(
+                When(label_normalized=needle, then=Value(3)),
+                When(synonyms_concat__iregex=synonym_exact, then=Value(2)),
+                default=Value(1),
+                output_field=IntegerField(),
             ),
-            synonym_score=TrigramSimilarity(
+            label_score=TrigramWordSimilarity(
+                needle,
+                "label_normalized",
+            ),
+            synonym_score=TrigramWordSimilarity(
+                needle,
                 "synonyms_concat",
-                search_text,
             ),
         )
         .annotate(
@@ -75,13 +90,20 @@ def lookup_hpo_terms(search_text: str, limit: int = 25) -> QuerySet:
                 F("synonym_score"),
             )
         )
-        .filter(
+    )
+
+    if min_score is not None:
+        # Hard cutoff: the score threshold replaces the looser icontains/0.3 filter
+        qs = qs.filter(similarity__gt=min_score)
+    else:
+        qs = qs.filter(
             Q(label__icontains=search_text)
             | Q(synonyms_concat__icontains=search_text)
-            | Q(similarity__gte=0.15)
+            | Q(similarity__gte=0.3)
         )
-        .order_by("-similarity", "label")[:limit]
-    )
+
+    qs = qs.order_by("-match_tier", "-similarity", "label")
+    return qs[:max_matches] if max_matches is not None else qs
 
 
 def get_hpo_descendant_ids(
@@ -201,17 +223,18 @@ def phenotype_cohort_summary(participants: QuerySet) -> dict:
 
 def resolve_hpo_inputs(
     inputs: Iterable[str],
+    min_score: float,
+    max_matches: int,    # safety cap, see below
 ) -> tuple[set[str], list[dict]]:
     """
     Resolve a mixture of HPO IDs and text labels into HPO term IDs.
 
-    Exact HPO IDs are resolved directly. Text inputs use the highest-ranked
-    result returned by ``lookup_hpo_terms``.
+    Exact HPO IDs resolve to a single term. Text inputs resolve to up to
+    ``limit_per_input`` of the highest-ranked results from
+    ``lookup_hpo_terms``.
 
     Returns:
-        A tuple containing:
-
-        - the set of resolved HPO IDs;
+        - the set of all resolved HPO IDs;
         - resolution details for each submitted input.
     """
     resolved_ids = set()
@@ -224,33 +247,44 @@ def resolve_hpo_inputs(
             continue
 
         if value.upper().startswith("HP:"):
-            term = (
-                HPOTerm.objects
-                .filter(
+            matches = list(
+                HPOTerm.objects.filter(
                     hpo_id__iexact=value,
                     deprecated=False,
-                )
-                .first()
+                )[:1]
             )
         else:
-            term = lookup_hpo_terms(value, limit=1).first()
+            matches = list(
+                lookup_hpo_terms(value, min_score=min_score, max_matches=max_matches)
+            )
 
-        if term is None:
+        if not matches:
             resolutions.append({
                 "input": value,
                 "resolved": False,
                 "hpo_id": None,
                 "label": None,
+                "matches": [],
             })
             continue
 
-        resolved_ids.add(term.hpo_id)
+        resolved_ids.update(term.hpo_id for term in matches)
 
         resolutions.append({
             "input": value,
             "resolved": True,
-            "hpo_id": term.hpo_id,
-            "label": term.label,
+            # Top match, kept so existing consumers of these keys don't break
+            "hpo_id": matches[0].hpo_id,
+            "label": matches[0].label,
+            "similarity_score": matches[0].similarity,
+            "matches": [
+                {
+                    "hpo_id": term.hpo_id,
+                    "label": term.label,
+                    "similarity_score": term.similarity,
+                }
+                for term in matches
+            ],
         })
 
     return resolved_ids, resolutions
