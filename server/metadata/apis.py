@@ -3,12 +3,17 @@
 
 from drf_yasg import openapi
 from drf_yasg.utils import swagger_auto_schema
+
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
-from rest_framework.permissions import IsAuthenticated, AllowAny
+from rest_framework.permissions import IsAuthenticated
 from rest_framework_simplejwt.authentication import JWTAuthentication
 from rest_framework.response import Response
-from rest_framework.views import APIView
+
+from config.api_mixins import (
+    SuppressSerializerFieldsMixin,
+    SUPPRESS_FIELDS_PARAMETER,
+)
 from config.selectors import (
     response_constructor,
     response_status,
@@ -25,7 +30,6 @@ from metadata.models import (
     Phenotype,
     Biobank,
 )
-
 from metadata.services import (
     AnalyteSerializer,
     GeneticFindingsInputSerializer,
@@ -41,23 +45,45 @@ from metadata.services import (
 )
 
 
-class ParticipantViewSet(viewsets.ViewSet):
+class OptimizedQuerysetMixin:
+    select_related_fields = ()
+    prefetch_related_fields = ()
+
+    def optimize_queryset(self, queryset):
+        if self.select_related_fields:
+            queryset = queryset.select_related(*self.select_related_fields)
+        if self.prefetch_related_fields:
+            queryset = queryset.prefetch_related(*self.prefetch_related_fields)
+        return queryset
+
+
+class ParticipantViewSet(
+    SuppressSerializerFieldsMixin,
+    OptimizedQuerysetMixin,
+    viewsets.GenericViewSet,
+):
     authentication_classes = [JWTAuthentication]
     permission_classes = [IsAuthenticated]
+    serializer_class = ParticipantOutputSerializer
+    select_related_fields = ("changed_by", "family_id")
+    prefetch_related_fields = ("internal_project_id", "pmid_id", "twin_id", "reported_race")
 
     @swagger_auto_schema(
         method="get",
         operation_description="Retrieve all Participant entries",
+        manual_parameters=[SUPPRESS_FIELDS_PARAMETER],
         responses={200: ParticipantOutputSerializer(many=True), 400: "Bad request"},
         tags=["Participant"],
     )
     @action(detail=False, methods=["get"], url_path="all")
     def list_all(self, request):
-        queryset = get_visible_objects(
-            model=Participant,
-            superuser=self.request.user.is_superuser
+        queryset = self.optimize_queryset(
+            get_visible_objects(
+                model=Participant,
+                superuser=self.request.user.is_superuser
+            )
         )
-        serializer = ParticipantOutputSerializer(queryset, many=True)
+        serializer = self.get_serializer(queryset, many=True)
         return Response(serializer.data, status=200)
 
     @swagger_auto_schema(
@@ -97,7 +123,8 @@ class ParticipantViewSet(viewsets.ViewSet):
                 openapi.IN_QUERY,
                 description="Comma-separated list of IDs",
                 type=openapi.TYPE_STRING,
-            )
+            ),
+            SUPPRESS_FIELDS_PARAMETER,
         ],
         responses={200: "All success", 207: "Partial success", 400: "Bad request"},
         tags=["Participant"],
@@ -106,7 +133,7 @@ class ParticipantViewSet(viewsets.ViewSet):
         superuser = self.request.user.is_superuser
         ids = [i.strip() for i in request.GET.get("ids", "").split(",") if i.strip()]
         participants = bulk_retrieve(Participant, ids, "participant_id")
-            
+
         response_data, accepted, rejected = [], False, False
 
         for participant_id in ids:
@@ -122,12 +149,16 @@ class ParticipantViewSet(viewsets.ViewSet):
                     rejected = True
 
                 else:
+                    participant_data = self.suppress_mapping_fields(
+                        participants[participant_id]
+                    )
+
                     response_data.append(
                         response_constructor(
                             identifier=participant_id,
                             request_status="SUCCESS",
                             code=200,
-                            data=participants[participant_id],
+                            data=participant_data,
                         )
                     )
                     accepted = True
@@ -242,23 +273,32 @@ class ParticipantViewSet(viewsets.ViewSet):
         return Response(response_data, status=response_status(accepted, rejected))
 
 
-class FamilyViewSet(viewsets.ViewSet):
+class FamilyViewSet(
+    SuppressSerializerFieldsMixin,
+    OptimizedQuerysetMixin,
+    viewsets.GenericViewSet,
+):
     authentication_classes = [JWTAuthentication]
     permission_classes = [IsAuthenticated]
+    serializer_class = FamilySerializer
+    select_related_fields = ("changed_by", )
 
     @swagger_auto_schema(
         method="get",
         operation_description="Retrieve all Family entries",
+        manual_parameters=[SUPPRESS_FIELDS_PARAMETER],
         responses={200: FamilySerializer(many=True), 400: "Bad request"},
         tags=["Family"],
     )
     @action(detail=False, methods=["get"], url_path="all")
     def list_all(self, request):
-        queryset = get_visible_objects(
-            superuser=self.request.user.is_superuser,
-            model=Family
+        queryset = self.optimize_queryset(
+            get_visible_objects(
+                model=Family,
+                superuser=self.request.user.is_superuser
+            )
         )
-        serializer = FamilySerializer(queryset, many=True)
+        serializer = self.get_serializer(queryset, many=True)
         return Response(serializer.data, status=200)
 
     @swagger_auto_schema(
@@ -298,7 +338,8 @@ class FamilyViewSet(viewsets.ViewSet):
                 openapi.IN_QUERY,
                 description="Comma-separated list of IDs",
                 type=openapi.TYPE_STRING,
-            )
+            ),
+            SUPPRESS_FIELDS_PARAMETER,
         ],
         responses={200: "All success", 207: "Partial success", 400: "Bad request"},
         tags=["Family"],
@@ -322,12 +363,16 @@ class FamilyViewSet(viewsets.ViewSet):
                     rejected = True
 
                 else:
+                    family_data = self.suppress_mapping_fields(
+                        family[family_id]
+                    )
+
                     response_data.append(
                         response_constructor(
                             identifier=family_id,
                             request_status="SUCCESS",
                             code=200,
-                            data=family[family_id],
+                            data=family_data,
                         )
                     )
                     accepted = True
@@ -440,23 +485,32 @@ class FamilyViewSet(viewsets.ViewSet):
         return Response(response_data, status=response_status(accepted, rejected))
 
 
-class AnalyteViewSet(viewsets.ViewSet):
+class AnalyteViewSet(
+    SuppressSerializerFieldsMixin,
+    OptimizedQuerysetMixin,
+    viewsets.GenericViewSet,
+):
     authentication_classes = [JWTAuthentication]
     permission_classes = [IsAuthenticated]
+    serializer_class = AnalyteSerializer
+    select_related_fields = ("changed_by", "participant_id")
 
     @swagger_auto_schema(
         method="get",
         operation_description="Retrieve all Analyte entries",
+        manual_parameters=[SUPPRESS_FIELDS_PARAMETER],
         responses={200: AnalyteSerializer(many=True), 400: "Bad request"},
         tags=["Analyte"],
     )
     @action(detail=False, methods=["get"], url_path="all")
     def list_all(self, request):
-        queryset = get_visible_objects(
-            model=Analyte,
-            superuser=self.request.user.is_superuser
+        queryset = self.optimize_queryset(
+            get_visible_objects(
+                model=Analyte,
+                superuser=self.request.user.is_superuser
+            )
         )
-        serializer = AnalyteSerializer(queryset, many=True)
+        serializer = self.get_serializer(queryset, many=True)
         return Response(serializer.data, status=200)
 
     @swagger_auto_schema(
@@ -496,7 +550,8 @@ class AnalyteViewSet(viewsets.ViewSet):
                 openapi.IN_QUERY,
                 description="Comma-separated list of IDs",
                 type=openapi.TYPE_STRING,
-            )
+            ),
+            SUPPRESS_FIELDS_PARAMETER,
         ],
         responses={200: "All success", 207: "Partial success", 400: "Bad request"},
         tags=["Analyte"],
@@ -518,13 +573,17 @@ class AnalyteViewSet(viewsets.ViewSet):
                         )
                     )
                     rejected = True
-                else:    
+                else:
+                    analyte_data = self.suppress_mapping_fields(
+                        analyte[analyte_id]
+                    )
+
                     response_data.append(
                         response_constructor(
                             identifier=analyte_id,
                             request_status="SUCCESS",
                             code=200,
-                            data=analyte[analyte_id],
+                            data=analyte_data,
                         )
                     )
                     accepted = True
@@ -637,23 +696,32 @@ class AnalyteViewSet(viewsets.ViewSet):
         return Response(response_data, status=response_status(accepted, rejected))
 
 
-class PhenotypeViewSet(viewsets.ViewSet):
+class PhenotypeViewSet(
+    SuppressSerializerFieldsMixin,
+    OptimizedQuerysetMixin,
+    viewsets.GenericViewSet,
+):
     authentication_classes = [JWTAuthentication]
     permission_classes = [IsAuthenticated]
+    serializer_class = PhenotypeSerializer
+    select_related_fields = ("changed_by", "participant_id")
 
     @swagger_auto_schema(
         method="get",
+        manual_parameters=[SUPPRESS_FIELDS_PARAMETER],
         operation_description="Retrieve all Phenotype entries",
         responses={200: PhenotypeSerializer(many=True), 400: "Bad request"},
         tags=["Phenotype"],
     )
     @action(detail=False, methods=["get"], url_path="all")
     def list_all(self, request):
-        queryset = get_visible_objects(
-            model=Phenotype,
-            superuser=self.request.user.is_superuser
+        queryset = self.optimize_queryset(
+            get_visible_objects(
+                model=Phenotype,
+                superuser=self.request.user.is_superuser
+            )
         )
-        serializer = PhenotypeSerializer(queryset, many=True)
+        serializer = self.get_serializer(queryset, many=True)
         return Response(serializer.data, status=200)
 
     @swagger_auto_schema(
@@ -693,7 +761,8 @@ class PhenotypeViewSet(viewsets.ViewSet):
                 openapi.IN_QUERY,
                 description="Comma-separated list of IDs",
                 type=openapi.TYPE_STRING,
-            )
+            ),
+            SUPPRESS_FIELDS_PARAMETER,
         ],
         responses={200: "All success", 207: "Partial success", 400: "Bad request"},
         tags=["Phenotype"],
@@ -717,12 +786,15 @@ class PhenotypeViewSet(viewsets.ViewSet):
                     rejected = True
 
                 else:
+                    phenotype_data = self.suppress_mapping_fields(
+                        phenotype[phenotype_id]
+                    )
                     response_data.append(
                         response_constructor(
                             identifier=phenotype_id,
                             request_status="SUCCESS",
                             code=200,
-                            data=phenotype[phenotype_id],
+                            data=phenotype_data,
                         )
                     )
                     accepted = True
@@ -837,23 +909,33 @@ class PhenotypeViewSet(viewsets.ViewSet):
         return Response(response_data, status=response_status(accepted, rejected))
 
 
-class GeneticFindingsViewSet(viewsets.ViewSet):
+class GeneticFindingsViewSet(
+    SuppressSerializerFieldsMixin,
+    OptimizedQuerysetMixin,
+    viewsets.GenericViewSet,
+):
     authentication_classes = [JWTAuthentication]
     permission_classes = [IsAuthenticated]
+    serializer_class = GeneticFindingsOutputSerializer
+    select_related_fields = ("changed_by", "participant_id")
+    prefetch_related_fields = ("additional_family_members_with_variant", )
 
     @swagger_auto_schema(
         method="get",
         operation_description="Retrieve all Genetic Findings entries",
+        manual_parameters=[SUPPRESS_FIELDS_PARAMETER],
         responses={200: GeneticFindingsOutputSerializer(many=True), 400: "Bad request"},
         tags=["GeneticFindings"],
     )
     @action(detail=False, methods=["get"], url_path="all")
     def list_all(self, request):
-        queryset = get_visible_objects(
-            model=GeneticFindings,
-            superuser=self.request.user.is_superuser
+        queryset = self.optimize_queryset(
+            get_visible_objects(
+                model=GeneticFindings,
+                superuser=self.request.user.is_superuser
+            )
         )
-        serializer = GeneticFindingsInputSerializer(queryset, many=True)
+        serializer = self.get_serializer(queryset, many=True)
         return Response(serializer.data, status=200)
 
     @swagger_auto_schema(
@@ -898,7 +980,8 @@ class GeneticFindingsViewSet(viewsets.ViewSet):
                 openapi.IN_QUERY,
                 description="Comma-separated list of IDs",
                 type=openapi.TYPE_STRING,
-            )
+            ),
+            SUPPRESS_FIELDS_PARAMETER,
         ],
         responses={200: "All success", 207: "Partial success", 400: "Bad request"},
         tags=["GeneticFindings"],
@@ -920,12 +1003,15 @@ class GeneticFindingsViewSet(viewsets.ViewSet):
                         )
                     )
                 else:
+                    genetic_findings_data = self.suppress_mapping_fields(
+                        genetic_findings[genetic_findings_id]
+                    )
                     response_data.append(
                         response_constructor(
                             identifier=genetic_findings_id,
                             request_status="SUCCESS",
                             code=200,
-                            data=genetic_findings[genetic_findings_id],
+                            data=genetic_findings_data,
                         )
                     )
                     accepted = True
@@ -977,7 +1063,7 @@ class GeneticFindingsViewSet(viewsets.ViewSet):
                             code=403,
                         )
                     )
-                    
+
                 else:
                     data, result = update_metadata_entry(
                         "genetic_findings",
@@ -1043,23 +1129,33 @@ class GeneticFindingsViewSet(viewsets.ViewSet):
         return Response(response_data, status=response_status(accepted, rejected))
 
 
-class BiobankViewSet(viewsets.ViewSet):
+class BiobankViewSet(
+    SuppressSerializerFieldsMixin,
+    OptimizedQuerysetMixin,
+    viewsets.GenericViewSet,
+):
     authentication_classes = [JWTAuthentication]
     permission_classes = [IsAuthenticated]
+    serializer_class = BiobankSerializer
+    select_related_fields = ("changed_by", "participant_id")
+    prefetch_related_fields = ("child_analytes", "experiments", "alignments")
 
     @swagger_auto_schema(
         method="get",
         operation_description="Retrieve all Biobank entries",
+        manual_parameters=[SUPPRESS_FIELDS_PARAMETER],
         responses={200: BiobankSerializer(many=True), 400: "Bad request"},
         tags=["Biobank"],
     )
     @action(detail=False, methods=["get"], url_path="all")
     def list_all(self, request):
-        queryset = get_visible_objects(
-            model=Biobank,
-            superuser=self.request.user.is_superuser
+        queryset = self.optimize_queryset(
+            get_visible_objects(
+                model=Biobank,
+                superuser=self.request.user.is_superuser
+            )
         )
-        serializer = BiobankSerializer(queryset, many=True)
+        serializer = self.get_serializer(queryset, many=True)
         return Response(serializer.data, status=200)
 
     @swagger_auto_schema(
@@ -1070,7 +1166,8 @@ class BiobankViewSet(viewsets.ViewSet):
                 description="Comma-separated list of IDs",
                 type=openapi.TYPE_STRING,
                 required=True
-            )
+            ),
+            SUPPRESS_FIELDS_PARAMETER,
         ],
         responses={200: "All success", 207: "Partial success", 400: "Bad request"},
         tags=["Biobank"],
@@ -1095,12 +1192,15 @@ class BiobankViewSet(viewsets.ViewSet):
                     rejected = True
 
                 else:
+                    biobank_data = self.suppress_mapping_fields(
+                        biobanks[biobank_id]
+                     )
                     response_data.append(
                         response_constructor(
                             identifier=biobank_id,
                             request_status="SUCCESS",
                             code=200,
-                            data=biobanks[biobank_id],
+                            data=biobank_data,
                         )
                     )
                     accepted = True

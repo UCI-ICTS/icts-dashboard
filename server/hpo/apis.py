@@ -313,6 +313,8 @@ class PhenotypeCohortViewSet(viewsets.ViewSet):
         try:
             result = build_phenotype_cohort_summary(
                 terms=serializer.validated_data["terms"],
+                min_score=0.55,
+                max_matches=50,
                 include_descendants=serializer.validated_data[
                     "include_descendants"
                 ],
@@ -328,7 +330,7 @@ class PhenotypeCohortViewSet(viewsets.ViewSet):
             result,
             status=status.HTTP_200_OK,
         )
-    
+
 
 TEST_RETURN = [
   {
